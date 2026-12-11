@@ -124,4 +124,16 @@ describe('command search', () => {
 		expect(store.fts5Enabled).toBe(false);
 		expect(hits[0]?.command.id).toBe(command.id);
 	});
+
+	test('matches token prefixes in names and commands', () => {
+		store = new CommandStore();
+		const command = store.createCommand({ name: 'status', command: 'htop' });
+		const other = store.createCommand({ name: 'Serve', command: 'bun run dev' });
+
+		for (const query of ['sta', 'stat', 'status', 'hto', 'htop']) {
+			const ids = store.searchCommands(query).map((hit) => hit.command.id);
+			expect(ids).toContain(command.id);
+			expect(ids).not.toContain(other.id);
+		}
+	});
 });

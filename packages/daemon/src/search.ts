@@ -9,7 +9,7 @@ const DAY_MS = 86_400_000;
 
 export function toFtsQuery(query: string): string {
 	const terms = query.normalize('NFKD').match(/[\p{L}\p{N}_-]+/gu) ?? [];
-	return terms.map((term) => `"${term.replaceAll('"', '""')}"`).join(' OR ');
+	return terms.map((term) => `"${term.replaceAll('"', '""')}"*`).join(' OR ');
 }
 
 export function rankFtsResults(results: RankedCommand[], now = Date.now()): SearchHit[] {

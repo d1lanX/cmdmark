@@ -3,14 +3,16 @@ import { createInterface } from 'node:readline/promises';
 import { runDaemon } from '@cmdmark/daemon';
 import { RpcClient, RpcClientError, decodeOutput } from '@cmdmark/protocol/client';
 import { connectOrStartDaemon, defaultDaemonLaunchSpec, spawnDaemonProcess } from '@cmdmark/protocol/autostart';
-import type { RpcNotification, RpcResults, RunRecord } from '@cmdmark/protocol';
+import type { CommandRecord, RpcNotification, RpcResults, RunRecord, SearchHit } from '@cmdmark/protocol';
 import { resolveTemplate, templateVariables } from '@cmdmark/protocol/template';
+import { pickCommand, type PickerSelection } from './picker.ts';
+import { resolveCommandQuery, type CommandResolution } from './resolve.ts';
 
 const DETACH_KEY = 'ctrl-]';
 
 async function main(): Promise<void> {
 	const args = commandLineArguments();
-    const executableName = basename(process.execPath || process.argv[0] || 'cmdmark');
+	const executableName = basename(process.execPath || process.argv[0] || 'cmdmark');
 	const [command, ...rest] = args;
 
 	if (command === 'daemon' || (executableName === 'cmdmarkd' && command === undefined)) {
@@ -21,7 +23,11 @@ async function main(): Promise<void> {
 		process.stdout.write('cmdmark 0.1.0\n');
 		return;
 	}
-	if (!command || command === 'help' || command === '--help' || command === '-h') {
+	if (command === 'help' || command === '--help' || command === '-h') {
+		printUsage();
+		return;
+	}
+	if (!command && !isInteractive()) {
 		printUsage();
 		return;
 	}
@@ -29,7 +35,12 @@ async function main(): Promise<void> {
 	const client = new RpcClient();
 	await connectOrStartDaemon(client, () => spawnDaemonProcess(defaultDaemonLaunchSpec()));
 	try {
-		await runCommand(client, command, rest);
+		if (!command) {
+			const selection = await pickCommand(client);
+			if (selection) await startPickerSelection(client, selection);
+		} else {
+			await runCommand(client, command, rest);
+		}
 	} finally {
 		client.close();
 	}
@@ -60,33 +71,12 @@ async function runCommand(client: RpcClient, command: string, args: string[]): P
 			for (const hit of hits) process.stdout.write(`${hit.command.id}\t${hit.score.toFixed(3)}\t${hit.command.name}\t${hit.command.command}\n`);
 			return;
 		}
-        case 'run': {
-            const separator = args.indexOf('--');
-            let request: { commandId?: string; command: string; cwd?: string | null; shell?: string; env?: Record<string, string> };
-            if (separator === 0) {
-                const template = args.slice(1).join(' ').trim();
-                if (!template) throw new Error('ad-hoc command is required after --');
-                const values = await collectTemplateValues(template, [], {});
-                request = { command: resolveTemplate(template, values) };
-            } else {
-                const commandId = args[0];
-                if (!commandId) throw new Error('usage: cmdmark run <command_id> [--param name=value] | cmdmark run -- <shell command>');
-                const { command: bookmark } = await client.request('commands.get', { id: commandId });
-                if (!bookmark) throw new Error(`command not found: ${commandId}`);
-                const provided = parseParameterOptions(args.slice(1));
-                const values = await collectTemplateValues(bookmark.command, bookmark.params, provided);
-                request = {
-                    commandId,
-                    command: resolveTemplate(bookmark.command, values, bookmark.params),
-                    cwd: bookmark.cwd,
-                    shell: bookmark.shell,
-                    env: bookmark.env
-                };
-            }
-            const { run } = await client.request('runs.start', request);
-            process.stdout.write(`${run.runId}\n`);
-            return;
-		}
+		case 'find':
+			await findAndRun(client, args);
+			return;
+		case 'run':
+			await runSavedCommand(client, args);
+			return;
 		case 'ps': {
 			const { runs } = await client.request('runs.list', {});
 			for (const run of runs) printRun(run);
@@ -111,6 +101,120 @@ async function runCommand(client: RpcClient, command: string, args: string[]): P
 		default:
 			throw new Error(`unknown command: ${command}`);
 	}
+}
+
+async function findAndRun(client: RpcClient, args: string[]): Promise<void> {
+	const print = args.includes('--print');
+	const query = args.filter((arg) => arg !== '--print').join(' ').trim();
+	if (print || !isInteractive()) {
+		const { hits } = await client.request('commands.search', { query });
+		printHitTable(hits);
+		return;
+	}
+	const selection = await pickCommand(client, query);
+	if (selection) await startPickerSelection(client, selection);
+}
+
+async function runSavedCommand(client: RpcClient, args: string[]): Promise<void> {
+	const separator = args.indexOf('--');
+	if (separator === 0) {
+		const template = args.slice(1).join(' ').trim();
+		if (!template) throw new Error('ad-hoc command is required after --');
+		const values = await collectTemplateValues(template, [], {});
+		const { run } = await client.request('runs.start', { command: resolveTemplate(template, values) });
+		process.stdout.write(`${run.runId}\n`);
+		return;
+	}
+
+	const attachAfter = args.includes('--attach');
+	const savedArgs = args.filter((arg) => arg !== '--attach');
+	const parameterStart = savedArgs.findIndex((arg) => arg === '--param' || arg === '-p');
+	const optionArgs = parameterStart === -1 ? savedArgs : savedArgs.slice(0, parameterStart);
+	const parameterArgs = parameterStart === -1 ? [] : savedArgs.slice(parameterStart);
+	if (optionArgs.includes('--')) throw new Error('usage: cmdmark run <id-or-name> [--attach] [--param name=value] | cmdmark run -- <shell command>');
+
+	const query = optionArgs.join(' ').trim();
+	const provided = parseParameterOptions(parameterArgs);
+
+	if (!query) {
+		if (!isInteractive()) throw new Error('usage: cmdmark run <id-or-name> [--attach] [--param name=value] | cmdmark run -- <shell command>');
+		const selection = await pickCommand(client);
+		if (selection) await startPickerSelection(client, selection, provided);
+		return;
+	}
+
+	const { command: byId } = await client.request('commands.get', { id: query });
+	let resolution: CommandResolution;
+	if (byId) {
+		resolution = { kind: 'match', command: byId };
+	} else {
+		const { hits } = await client.request('commands.search', { query });
+		resolution = resolveCommandQuery(query, hits);
+	}
+
+	if (resolution.kind === 'none') throw new Error(`no saved command matches: ${query}`);
+	if (resolution.kind === 'ambiguous') {
+		if (!isInteractive()) throw new Error(ambiguousMessage(query, resolution.hits));
+		const selection = await pickCommand(client, query);
+		if (selection) await startPickerSelection(client, selection, provided);
+		return;
+	}
+
+	if (!byId) process.stderr.write(`cmdmark: ${resolution.command.name} — ${resolution.command.command}\n`);
+	await startBookmark(client, resolution.command, provided, attachAfter);
+}
+
+async function startPickerSelection(
+	client: RpcClient,
+	selection: PickerSelection,
+	provided: Record<string, string> = {}
+): Promise<void> {
+	await startBookmark(client, selection.command, provided, selection.mode === 'attach');
+}
+
+async function startBookmark(
+	client: RpcClient,
+	bookmark: CommandRecord,
+	provided: Record<string, string>,
+	attachAfter: boolean
+): Promise<void> {
+	const values = await collectTemplateValues(bookmark.command, bookmark.params, provided);
+	const { run } = await client.request('runs.start', {
+		commandId: bookmark.id,
+		command: resolveTemplate(bookmark.command, values, bookmark.params),
+		cwd: bookmark.cwd,
+		shell: bookmark.shell,
+		env: bookmark.env
+	});
+	if (attachAfter) {
+		process.stderr.write(`cmdmark: run ${run.runId}\n`);
+		await attach(client, run.runId);
+	} else {
+		process.stdout.write(`${run.runId}\n`);
+	}
+}
+
+function printHitTable(hits: SearchHit[]): void {
+	for (const hit of hits) {
+		const bookmark = hit.command;
+		const star = bookmark.favorite ? '★' : ' ';
+		process.stdout.write(`${star}\t${bookmark.id}\t${bookmark.name}\t${bookmark.command}\n`);
+	}
+}
+
+function ambiguousMessage(query: string, hits: SearchHit[]): string {
+	const shown = hits.slice(0, 8).map((hit) => `  ${hit.command.id}  ${hit.command.name}`);
+	const remaining = hits.length - shown.length;
+	return [
+		`multiple saved commands match "${query}":`,
+		...shown,
+		...(remaining > 0 ? [`  … and ${remaining} more`] : []),
+		'pass an exact name or id, or use cmdmark find to pick one'
+	].join('\n');
+}
+
+function isInteractive(): boolean {
+	return Boolean(process.stdin.isTTY && process.stdout.isTTY && typeof process.stdin.setRawMode === 'function');
 }
 
 async function showLogs(client: RpcClient, args: string[]): Promise<void> {
@@ -343,10 +447,13 @@ function printUsage(): void {
 	process.stdout.write(`cmdmark — Linux command bookmarks and process manager
 
 Usage:
+  cmdmark                                            pick and run a saved command
+  cmdmark find [query] [--print]                     search and pick a saved command
   cmdmark add <name> -- <shell command>
   cmdmark list
   cmdmark search <query>
-  cmdmark run <command_id> [--param name=value] | cmdmark run -- <shell command>
+  cmdmark run <id-or-name> [--attach] [--param name=value]
+  cmdmark run -- <shell command>
   cmdmark ps
   cmdmark stop <run_id>
   cmdmark kill <run_id>

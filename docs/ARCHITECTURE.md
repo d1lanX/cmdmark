@@ -9,8 +9,9 @@ The GUI and CLI are clients of the daemon; closing either client does not stop m
   runtime envelope validators, Unix-socket client, and daemon-autostart helper.
 - `packages/daemon` owns SQLite migrations and CRUD/search, the `PtyBackend` seam, process
   supervision, logs/ring buffers, and the Unix-domain socket server.
-- `packages/cli` owns `cmdmark` command dispatch, daemon launch, and interactive local-terminal
-  attach. `cmdmark daemon --foreground` runs the daemon entry point.
+- `packages/cli` owns `cmdmark` command dispatch, daemon launch, the interactive saved-command
+  picker, and interactive local-terminal attach. `cmdmark daemon --foreground` runs the daemon
+  entry point.
 - `packages/gui` owns the native gpuix-svelte client. It does not own child processes or SQLite.
 
 The compiled CLI/daemon artifact is one executable in `dist/cmdmark`. A small `dist/cmdmarkd` shell
